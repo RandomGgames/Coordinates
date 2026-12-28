@@ -67,7 +67,7 @@ jobs:
           fi
           echo "file=$archive" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve Modrinth project type
+      - name: Detect pack type for Modrinth
         id: modrinth
         if: ${{ inputs.publish_modrinth }}
         env:
@@ -78,24 +78,16 @@ jobs:
           test -n "$MODRINTH_PROJECT_ID" || { echo "Set the repository variable MODRINTH_PROJECT_ID."; exit 1; }
           test -n "$MODRINTH_TOKEN" || { echo "Set the repository secret MODRINTH_TOKEN."; exit 1; }
 
-          project_type="$(curl --fail --silent --show-error \
-            --header "Authorization: $MODRINTH_TOKEN" \
-            --header "User-Agent: RandomGgames/Coordinates (https://github.com/RandomGgames/Coordinates)" \
-            "https://api.modrinth.com/v2/project/$MODRINTH_PROJECT_ID" | jq -er '.project_type')"
-          case "$project_type" in
-            datapack)
-              test -d data || { echo "Error: Modrinth project is a datapack, but data/ is missing."; exit 1; }
-              loader=datapack
-              ;;
-            resourcepack)
-              test -d assets || { echo "Error: Modrinth project is a resource pack, but assets/ is missing."; exit 1; }
-              loader=minecraft
-              ;;
-            *)
-              echo "Error: unsupported Modrinth project type '$project_type'; expected datapack or resourcepack."
-              exit 1
-              ;;
-          esac
+          if [[ -d data && ! -d assets ]]; then
+            project_type=datapack
+            loader=datapack
+          elif [[ -d assets && ! -d data ]]; then
+            project_type=resourcepack
+            loader=minecraft
+          else
+            echo "Error: cannot infer a single Modrinth pack type; provide exactly one of data/ or assets/."
+            exit 1
+          fi
           echo "loader=$loader" >> "$GITHUB_OUTPUT"
           echo "pack_type=$project_type" >> "$GITHUB_OUTPUT"
 
