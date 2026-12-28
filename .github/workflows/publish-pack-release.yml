@@ -1,0 +1,129 @@
+name: Publish pack release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example, 1.0.0 or v1.0.0)"
+        required: true
+        type: string
+      versions:
+        description: "Minecraft version(s) or range (for example, 1.21.5 or [1.21,1.22))"
+        required: true
+        type: string
+      pack_type:
+        description: "Pack type to publish on Modrinth"
+        required: true
+        type: choice
+        options:
+          - resourcepack
+          - datapack
+      publish_modrinth:
+        description: "Publish this pack to Modrinth"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Package and publish
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Normalize release version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [[ ! "$tag" =~ ^v?[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Error: tag must contain only letters, numbers, dots, underscores, or hyphens."
+            exit 1
+          fi
+          if [[ "$tag" != v* ]]; then
+            tag="v$tag"
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Package selected pack type
+        id: package
+        env:
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PACK_TYPE: ${{ inputs.pack_type }}
+        run: |
+          test -f pack.mcmeta || { echo "Error: pack.mcmeta not found"; exit 1; }
+          archive="${REPOSITORY_NAME}-${VERSION}.zip"
+          zip -q -r "$archive" pack.mcmeta
+          if [[ "$PACK_TYPE" == "datapack" ]]; then
+            test -d data || { echo "Error: data/ not found for datapack"; exit 1; }
+            zip -q -r "$archive" data
+          else
+            test -d assets || { echo "Error: assets/ not found for resource pack"; exit 1; }
+            zip -q -r "$archive" assets
+          fi
+          if [[ -f pack.png ]]; then
+            zip -q "$archive" pack.png
+          fi
+          echo "file=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        uses: Kira-NT/mc-publish@v3
+        with:
+          github-tag: ${{ steps.version.outputs.tag }}
+          github-commitish: ${{ github.sha }}
+          github-generate-changelog: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-files: ${{ steps.package.outputs.file }}
+          github-fail-mode: fail
+          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ inputs.versions }}
+          version: ${{ steps.version.outputs.version }}
+          version-type: release
+          game-versions: ${{ inputs.versions }}
+
+      - name: Read generated GitHub release notes
+        id: release_notes
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          body="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+          delimiter="$(openssl rand -hex 16)"
+          {
+            echo "body<<$delimiter"
+            printf '%s\n' "$body"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify Modrinth configuration
+        if: ${{ inputs.publish_modrinth }}
+        env:
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          test -n "$MODRINTH_PROJECT_ID" || { echo "Set the repository variable MODRINTH_PROJECT_ID."; exit 1; }
+          test -n "$MODRINTH_TOKEN" || { echo "Set the repository secret MODRINTH_TOKEN."; exit 1; }
+
+      - name: Publish to Modrinth
+        if: ${{ inputs.publish_modrinth }}
+        uses: Kira-NT/mc-publish@v3
+        with:
+          modrinth-id: ${{ vars.MODRINTH_PROJECT_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-files: ${{ steps.package.outputs.file }}
+          modrinth-fail-mode: fail
+          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ inputs.versions }}
+          version: ${{ steps.version.outputs.version }}
+          version-type: release
+          modrinth-changelog: ${{ steps.release_notes.outputs.body }}
+          loaders: ${{ inputs.pack_type == 'datapack' && 'datapack' || 'minecraft' }}
+          game-versions: ${{ inputs.versions }}
+          modrinth-game-version-filter: none
