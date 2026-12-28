@@ -122,26 +122,62 @@ jobs:
             resourcepack) format_field=resource_pack_version ;;
             *) echo "Error: unsupported pack type '$PACK_TYPE'."; exit 1 ;;
           esac
+          minor_field="${format_field}_minor"
 
-          pack_format="$(jq -er '.pack.pack_format | select(type == "number" and floor == .)' pack.mcmeta)" || {
-            echo "Error: pack.mcmeta must contain an integer pack.pack_format."
+          format_bounds="$(jq -er '
+            def encode:
+              if type == "number" and floor == . then . * 1000
+              elif type == "array" and length == 2
+                and (.[0] | type == "number" and floor == .)
+                and (.[1] | type == "number" and floor == .)
+              then .[0] * 1000 + .[1]
+              else error("unsupported pack format value")
+              end;
+            .pack as $pack
+            | (if $pack.min_format != null or $pack.max_format != null then
+                 [$pack.min_format, $pack.max_format]
+               elif $pack.supported_formats != null then
+                 if ($pack.supported_formats | type) == "array" then $pack.supported_formats
+                 elif ($pack.supported_formats | type) == "object" then
+                   [$pack.supported_formats.min_inclusive, $pack.supported_formats.max_inclusive]
+                 else error("unsupported supported_formats value")
+                 end
+               elif $pack.pack_format != null then
+                 [$pack.pack_format, $pack.pack_format]
+               else error("pack format is missing")
+               end) as $bounds
+            | if ($bounds | length) != 2 or $bounds[0] == null or $bounds[1] == null then
+                error("pack format range must have both bounds")
+              else
+                [$bounds[0] | encode, $bounds[1] | encode] as $encoded
+                | if $encoded[0] > $encoded[1] then error("minimum pack format exceeds maximum")
+                  else $encoded | @tsv
+                  end
+              end
+          ' pack.mcmeta)" || {
+            echo "Error: pack.mcmeta must contain a supported pack format or format range."
             exit 1
           }
+          IFS=$'\t' read -r min_format max_format <<< "$format_bounds"
 
           # Resource packs and data packs use different pack-format versions; see
           # https://minecraft.wiki/w/Resource_pack and https://minecraft.wiki/w/Data_pack.
           # The registry is generated from Minecraft version metadata and keeps those formats separate.
           version_registry="$(curl --fail --silent --show-error \
             "https://raw.githubusercontent.com/misode/mcmeta/summary/versions/data.json")"
-          matching_versions="$(jq -c --arg field "$format_field" --argjson format "$pack_format" '
+          matching_versions="$(jq -c --arg field "$format_field" --arg minor_field "$minor_field" \
+            --argjson min "$min_format" --argjson max "$max_format" '
             [ .[]
               | select(.type == "release" and .stable == true)
-              | select(.[$field] == $format)
+              | select(
+                  ((.[$field] * 1000) + (.[$minor_field] // 0)) >= $min
+                  and ((.[$field] * 1000) + (.[$minor_field] // 0)) <= $max
+                )
               | .id
             ] | unique
           ' <<< "$version_registry")"
           if [[ "$(jq 'length' <<< "$matching_versions")" -eq 0 ]]; then
-            echo "Error: no Minecraft releases match $PACK_TYPE pack format $pack_format."
+            echo "Error: no Minecraft releases match the pack's $PACK_TYPE format range."
             exit 1
           fi
 
