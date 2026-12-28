@@ -174,7 +174,14 @@ jobs:
           fi
 
           versions="$(jq -r '.[]' <<< "$matching_versions")"
-          summary="$(jq -r 'join(", ")' <<< "$matching_versions")"
+          summary="$(jq -r '
+            sort_by(split(".") | map(tonumber))
+            | if length == 1 then
+              .[0]
+            else
+              "\(.[0])-\(.[-1])"
+            end
+          ' <<< "$matching_versions")"
           delimiter="$(openssl rand -hex 16)"
           {
             echo "versions<<$delimiter"
