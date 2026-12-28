@@ -11,13 +11,6 @@ on:
         description: "Minecraft version(s) or range (for example, 1.21.5 or [1.21,1.22))"
         required: true
         type: string
-      pack_type:
-        description: "Pack type to publish on Modrinth"
-        required: true
-        type: choice
-        options:
-          - resourcepack
-          - datapack
       publish_modrinth:
         description: "Publish this pack to Modrinth"
         required: true
@@ -52,27 +45,62 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Package selected pack type
+      - name: Package pack
         id: package
         env:
           REPOSITORY_NAME: ${{ github.event.repository.name }}
           VERSION: ${{ steps.version.outputs.version }}
-          PACK_TYPE: ${{ inputs.pack_type }}
         run: |
+          set -euo pipefail
           test -f pack.mcmeta || { echo "Error: pack.mcmeta not found"; exit 1; }
+          has_data=false
+          has_assets=false
+          [[ ! -d data ]] || has_data=true
+          [[ ! -d assets ]] || has_assets=true
+          if [[ "$has_data" == false && "$has_assets" == false ]]; then
+            echo "Error: at least one of data/ or assets/ must exist."
+            exit 1
+          fi
+
           archive="${REPOSITORY_NAME}-${VERSION}.zip"
           zip -q -r "$archive" pack.mcmeta
-          if [[ "$PACK_TYPE" == "datapack" ]]; then
-            test -d data || { echo "Error: data/ not found for datapack"; exit 1; }
-            zip -q -r "$archive" data
-          else
-            test -d assets || { echo "Error: assets/ not found for resource pack"; exit 1; }
-            zip -q -r "$archive" assets
-          fi
+          [[ "$has_data" == false ]] || zip -q -r "$archive" data
+          [[ "$has_assets" == false ]] || zip -q -r "$archive" assets
           if [[ -f pack.png ]]; then
             zip -q "$archive" pack.png
           fi
           echo "file=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Modrinth project type
+        id: modrinth
+        if: ${{ inputs.publish_modrinth }}
+        env:
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$MODRINTH_PROJECT_ID" || { echo "Set the repository variable MODRINTH_PROJECT_ID."; exit 1; }
+          test -n "$MODRINTH_TOKEN" || { echo "Set the repository secret MODRINTH_TOKEN."; exit 1; }
+
+          project_type="$(curl --fail --silent --show-error \
+            --header "Authorization: $MODRINTH_TOKEN" \
+            --header "User-Agent: RandomGgames/Coordinates (https://github.com/RandomGgames/Coordinates)" \
+            "https://api.modrinth.com/v2/project/$MODRINTH_PROJECT_ID" | jq -er '.project_type')"
+          case "$project_type" in
+            datapack)
+              test -d data || { echo "Error: Modrinth project is a datapack, but data/ is missing."; exit 1; }
+              loader=datapack
+              ;;
+            resourcepack)
+              test -d assets || { echo "Error: Modrinth project is a resource pack, but assets/ is missing."; exit 1; }
+              loader=minecraft
+              ;;
+            *)
+              echo "Error: unsupported Modrinth project type '$project_type'; expected datapack or resourcepack."
+              exit 1
+              ;;
+          esac
+          echo "loader=$loader" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub release
         uses: Kira-NT/mc-publish@v3
@@ -103,15 +131,6 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify Modrinth configuration
-        if: ${{ inputs.publish_modrinth }}
-        env:
-          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
-          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
-        run: |
-          test -n "$MODRINTH_PROJECT_ID" || { echo "Set the repository variable MODRINTH_PROJECT_ID."; exit 1; }
-          test -n "$MODRINTH_TOKEN" || { echo "Set the repository secret MODRINTH_TOKEN."; exit 1; }
-
       - name: Publish to Modrinth
         if: ${{ inputs.publish_modrinth }}
         uses: Kira-NT/mc-publish@v3
@@ -124,6 +143,6 @@ jobs:
           version: ${{ steps.version.outputs.version }}
           version-type: release
           modrinth-changelog: ${{ steps.release_notes.outputs.body }}
-          loaders: ${{ inputs.pack_type == 'datapack' && 'datapack' || 'minecraft' }}
+          loaders: ${{ steps.modrinth.outputs.loader }}
           game-versions: ${{ inputs.versions }}
           modrinth-game-version-filter: none
