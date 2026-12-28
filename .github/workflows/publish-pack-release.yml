@@ -7,10 +7,6 @@ on:
         description: "Release tag (for example, 1.0.0 or v1.0.0)"
         required: true
         type: string
-      versions:
-        description: "Minecraft version(s) or range (for example, 1.21.5 or [1.21,1.22))"
-        required: true
-        type: string
       publish_modrinth:
         description: "Publish this pack to Modrinth"
         required: true
@@ -101,6 +97,99 @@ jobs:
               ;;
           esac
           echo "loader=$loader" >> "$GITHUB_OUTPUT"
+          echo "pack_type=$project_type" >> "$GITHUB_OUTPUT"
+
+      - name: Determine Minecraft versions from pack format
+        id: game_versions
+        env:
+          PACK_TYPE: ${{ steps.modrinth.outputs.pack_type }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$PACK_TYPE" ]]; then
+            if [[ -d data && ! -d assets ]]; then
+              PACK_TYPE=datapack
+            elif [[ -d assets && ! -d data ]]; then
+              PACK_TYPE=resourcepack
+            else
+              echo "Error: cannot infer pack type from data/ and assets/; publish to Modrinth or provide only one pack directory."
+              exit 1
+            fi
+          fi
+
+          case "$PACK_TYPE" in
+            datapack) format_field=data_pack_version ;;
+            resourcepack) format_field=resource_pack_version ;;
+            *) echo "Error: unsupported pack type '$PACK_TYPE'."; exit 1 ;;
+          esac
+          minor_field="${format_field}_minor"
+
+          format_bounds="$(jq -er '
+            def encode:
+              if type == "number" and floor == . then . * 1000
+              elif type == "array" and length == 2
+                and (.[0] | type == "number" and floor == .)
+                and (.[1] | type == "number" and floor == .)
+              then .[0] * 1000 + .[1]
+              else error("unsupported pack format value")
+              end;
+            .pack as $pack
+            | (if $pack.min_format != null or $pack.max_format != null then
+                 [$pack.min_format, $pack.max_format]
+               elif $pack.supported_formats != null then
+                 if ($pack.supported_formats | type) == "array" then $pack.supported_formats
+                 elif ($pack.supported_formats | type) == "object" then
+                   [$pack.supported_formats.min_inclusive, $pack.supported_formats.max_inclusive]
+                 else error("unsupported supported_formats value")
+                 end
+               elif $pack.pack_format != null then
+                 [$pack.pack_format, $pack.pack_format]
+               else error("pack format is missing")
+               end) as $bounds
+            | if ($bounds | length) != 2 or $bounds[0] == null or $bounds[1] == null then
+                error("pack format range must have both bounds")
+              else
+                [($bounds[0] | encode), ($bounds[1] | encode)] as $encoded
+                | if $encoded[0] > $encoded[1] then error("minimum pack format exceeds maximum")
+                  else $encoded | @tsv
+                  end
+              end
+          ' pack.mcmeta)" || {
+            echo "Error: pack.mcmeta must contain a supported pack format or format range."
+            exit 1
+          }
+          IFS=$'\t' read -r min_format max_format <<< "$format_bounds"
+
+          # Resource packs and data packs use different pack-format versions; see
+          # https://minecraft.wiki/w/Resource_pack and https://minecraft.wiki/w/Data_pack.
+          # The registry is generated from Minecraft version metadata and keeps those formats separate.
+          version_registry="$(curl --fail --silent --show-error \
+            "https://raw.githubusercontent.com/misode/mcmeta/summary/versions/data.json")"
+          matching_versions="$(jq -c --arg field "$format_field" --arg minor_field "$minor_field" \
+            --argjson min "$min_format" --argjson max "$max_format" '
+            [ .[]
+              | select(.type == "release" and .stable == true)
+              | select(
+                  ((.[$field] * 1000) + (.[$minor_field] // 0)) >= $min
+                  and ((.[$field] * 1000) + (.[$minor_field] // 0)) <= $max
+                )
+              | .id
+            ] | unique
+          ' <<< "$version_registry")"
+          if [[ "$(jq 'length' <<< "$matching_versions")" -eq 0 ]]; then
+            echo "Error: no Minecraft releases match the pack's $PACK_TYPE format range."
+            exit 1
+          fi
+
+          versions="$(jq -r '.[]' <<< "$matching_versions")"
+          summary="$(jq -r 'join(", ")' <<< "$matching_versions")"
+          delimiter="$(openssl rand -hex 16)"
+          {
+            echo "versions<<$delimiter"
+            printf '%s\n' "$versions"
+            echo "$delimiter"
+            echo "summary=$summary"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub release
         uses: Kira-NT/mc-publish@v3
@@ -111,10 +200,10 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           github-files: ${{ steps.package.outputs.file }}
           github-fail-mode: fail
-          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ inputs.versions }}
+          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ steps.game_versions.outputs.summary }}
           version: ${{ steps.version.outputs.version }}
           version-type: release
-          game-versions: ${{ inputs.versions }}
+          game-versions: ${{ steps.game_versions.outputs.versions }}
 
       - name: Read generated GitHub release notes
         id: release_notes
@@ -139,10 +228,10 @@ jobs:
           modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
           modrinth-files: ${{ steps.package.outputs.file }}
           modrinth-fail-mode: fail
-          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ inputs.versions }}
+          name: ${{ github.event.repository.name }} v${{ steps.version.outputs.version }} for Minecraft ${{ steps.game_versions.outputs.summary }}
           version: ${{ steps.version.outputs.version }}
           version-type: release
           modrinth-changelog: ${{ steps.release_notes.outputs.body }}
           loaders: ${{ steps.modrinth.outputs.loader }}
-          game-versions: ${{ inputs.versions }}
+          game-versions: ${{ steps.game_versions.outputs.versions }}
           modrinth-game-version-filter: none
