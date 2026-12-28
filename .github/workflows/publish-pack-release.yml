@@ -149,7 +149,7 @@ jobs:
             | if ($bounds | length) != 2 or $bounds[0] == null or $bounds[1] == null then
                 error("pack format range must have both bounds")
               else
-                [$bounds[0] | encode, $bounds[1] | encode] as $encoded
+                [($bounds[0] | encode), ($bounds[1] | encode)] as $encoded
                 | if $encoded[0] > $encoded[1] then error("minimum pack format exceeds maximum")
                   else $encoded | @tsv
                   end
